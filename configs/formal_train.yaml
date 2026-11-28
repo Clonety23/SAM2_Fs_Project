@@ -1,0 +1,98 @@
+seed: 42
+device: cuda
+output_dir: ../outputs/formal
+data:
+  manifest: ../data/manifest.csv
+  image_size: [512, 512]
+  num_workers: 2
+  augment: true
+  horizontal_flip_probability: 0.5
+  vertical_flip_probability: 0.25
+  rotate90_probability: 0.0
+  contrast_probability: 0.0
+  contrast_range: [0.8, 1.35]
+  gamma_probability: 0.0
+  gamma_range: [0.8, 1.2]
+  shift_scale_rotate_probability: 0.5
+  shift_limit: 0.05
+  scale_limit: 0.10
+  rotate_limit: 15.0
+  gaussian_noise_probability: 0.15
+  gaussian_noise_variance: [1.0, 10.0]
+  color_augmentation: false
+  color_jitter_probability: 0.2
+model:
+  name: sam2.1_hiera_tiny
+  checkpoint: ../checkpoints/sam2.1_hiera_tiny.pt
+  sam2_config: configs/sam2.1/sam2.1_hiera_t.yaml
+  prompt_mode: full_box
+  input_size: 1024
+  freeze_image_encoder: false
+  freeze_prompt_encoder: true
+  decoder_type: medical_multiscale
+  decoder_channels: 128
+  normalization: minus_one_one
+train:
+  epochs: 100
+  batch_size: 1
+  learning_rate: 0.00001
+  weight_decay: 0.0001
+  threshold: 0.5
+  pseudo_weight: 0.3
+  early_stopping_patience: 15
+  amp: true
+  amp_dtype: bfloat16
+  gradient_accumulation_steps: 4
+  max_grad_norm: 1.0
+  show_progress: true
+  deep_supervision: true
+  deep_supervision_weights: [0.1, 0.2, 0.3, 0.4]
+visualization:
+  enabled: true
+  gradcam_enabled: true
+  gradcam_samples: 4
+  gradcam_smooth_sigma: 1.0
+  gradcam_percentile_low: 1.0
+  gradcam_percentile_high: 99.0
+  representative_sample_ids: []
+inference:
+  mode: sliding_window
+  window_size: [1024, 1024]
+  overlap: 0.25
+  batch_size: 1
+  tta_enabled: true
+  tta_transforms: [none, horizontal, vertical, both]
+  bootstrap_ci: true
+  bootstrap_iterations: 10000
+  bootstrap_seed: 42
+pseudo:
+  teacher_checkpoint: null
+  confidence_threshold: 0.90
+  min_foreground_ratio: 0.001
+  max_foreground_ratio: 0.70
+  max_components: 50
+memory:
+  enabled: false
+  bank_dir: ../outputs/memory_bank
+  teacher_checkpoint: null
+  reverse_validation:
+    enabled: true
+    calibration_samples: 5
+    calibration_split: calibration
+    quality_threshold: 0.85
+  retrieval:
+    top_k: 5
+    similarity: cosine
+  storage:
+    save_image_feature: true
+    save_mask_feature: true
+    save_quality_score: true
+  fusion:
+    enabled: true
+    mode: attention
+    alpha: 0.25
+    temperature: 0.1
+  self_training:
+    enabled: true
+    mask_alpha: 0.5
+    loss_weight: 1.0

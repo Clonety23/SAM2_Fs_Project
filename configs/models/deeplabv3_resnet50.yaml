@@ -1,0 +1,8 @@
+seed: 42
+device: cuda
+output_dir: ../../outputs/models/deeplabv3_resnet50
+data: {manifest: ../../data/manifest.csv, image_size: [512, 512], num_workers: 2}
+model: {name: deeplabv3_resnet50, in_channels: 3, checkpoint: ../../checkpoints/deeplabv3_resnet50_coco-cd0a2569.pth}
+train: {epochs: 100, batch_size: 4, learning_rate: 0.0001, weight_decay: 0.0001, threshold: 0.5, early_stopping_patience: 15, amp: true, amp_dtype: float16, gradient_accumulation_steps: 1, max_grad_norm: 1.0}
+inference: {mode: sliding_window, window_size: [512, 512], overlap: 0.25, batch_size: 4}
+

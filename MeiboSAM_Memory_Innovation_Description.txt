@@ -1,0 +1,158 @@
+MeiboSAM Memory 模块说明、参数配置与论文表述建议
+
+说明：本文档对应当前 SAM2_Fs_Project 中已经实现的 Memory 机制。当前实现属于“外部质量感知 Memory Guidance（quality-aware external memory guidance）”，不是对 SAM2 原生 memory encoder 或 video memory propagation 接口的重构。Memory 默认关闭；开启后作为独立模块参与伪标签筛选、记忆库构建和推理阶段的预测引导。
+
+==================== 第一块：Memory 的完整处理流程 ====================
+
+1. 数据划分与监督来源
+
+高质量（HQ）图像及其像素级标注用于建立基础 SAM2 分割能力。低质量（LQ）数据按照是否存在配对 mask 分为两类：具有配对 mask 的 LQ 图像用于 test、calibration 和 few-shot；没有配对 mask 的 LQ 图像作为 unlabeled 数据，仅用于教师模型生成伪标签。当前数据中 LQ mask 仅覆盖部分图像，因此不能把所有 LQ 图像都作为有标签样本使用。该划分避免了将无标注图像误当作真实监督，也为 Memory 的独立质量校准提供了依据。
+
+2. 低质量域伪标签生成
+
+首先使用已经训练好的教师模型对 LQ/unlabeled 图像进行预测，得到候选伪标签。伪标签经过前景比例、空预测和连通域数量等基本规则筛选，仅将形态上合理的候选结果写入 pseudo_manifest.csv。该阶段的目标是扩大低质量域训练样本规模，但候选伪标签不直接等价于真实标注。
+
+3. Memory 候选项构建
+
+对于每个通过初筛的 LQ 伪标签样本，提取并保存以下信息：
+
+（1）图像特征 image_feature：当前实现使用图像各通道的均值和标准差拼接形成 6 维设备无关特征，作为可替换的轻量特征接口；
+（2）伪标签特征 mask_feature：将二值伪标签缩放到 32×32 后保存，用于后续检索式空间引导；
+（3）图像路径、伪标签路径和样本 ID；
+（4）通过反向验证得到的质量分数 quality_score。
+
+每个 Memory 项保存为一个 .pt 文件，整个记忆库通过 bank_metadata.json 进行索引和复现。该设计使 Memory 与 SAM2 主干和训练权重解耦，后续可将当前轻量图像特征替换为 SAM2 image embedding，而不改变记忆库的接口。
+
+4. 反向验证与质量感知筛选
+
+从少量具有真实 mask 的 LQ/calibration 集中选取校准样本。对每一个伪标签候选，将其作为 support 信息输入 Memory-guided prediction，对校准图像产生预测，并与校准集真实 mask 计算 Dice。候选伪标签的质量分数定义为：
+
+Q_i = (1/K) × Σ_{k=1}^{K} Dice(P_{i,k}, Y_k)
+
+其中，K 为 calibration 样本数，P_{i,k} 为第 i 个候选伪标签对第 k 个校准样本产生的预测，Y_k 为对应真实 mask。只有当 Q_i 不低于 quality_threshold 时，候选项才会被写入最终 Memory bank。该步骤的核心作用是利用少量可靠标注估计伪标签的跨样本可迁移性，从而降低低质量域噪声伪标签进入记忆库的风险。
+
+5. 推理阶段的相似样本检索
+
+对于待预测 LQ 图像，计算其 query image_feature，并与 Memory bank 中所有 image_feature 计算余弦相似度。按照相似度排序后选取 top-k 个记忆项。每个记忆项同时携带 quality_score，因此检索结果不仅考虑图像外观相似性，也保留了该记忆项的可靠性信息。
+
+6. 质量感知的预测引导与融合
+
+将检索到的 mask_feature 恢复到当前图像预测尺寸，并根据相似度和质量分数计算 attention 权重。温度参数 temperature 控制相似度权重的尖锐程度。所有检索 mask 经加权后形成 memory guidance G。SAM2 原始分割概率图记为 P_base，最终输出为：
+
+P_final = (1 - α) × P_base + α × G
+
+其中 α 为 Memory 融合强度。这样，SAM2 仍然负责主要的像素级分割，Memory 只提供来自相似高质量样本的空间先验。Memory 关闭、记忆库不存在或检索结果为空时，系统自动返回 P_base，保持与原始 baseline 兼容。
+
+7. 与 self-training 的关系
+
+Memory 和 self-training 承担不同功能。self-training 使用高置信伪标签更新模型参数；Memory 不直接更新 SAM2 参数，而是保存经过反向验证的可靠样本，并在推理时提供非参数化引导。因此，实验中应分别报告：无 Memory 的 self-training、开启 Memory 的 self-training，以及必要时仅开启 Memory guidance 的结果。
+
+8. 当前实现产生的主要文件
+
+伪标签：outputs/pseudo_labels/ 与 pseudo_manifest.csv
+记忆库：outputs/memory_bank/*.pt 与 bank_metadata.json
+质量记录：outputs/memory_quality/quality_scores.csv
+最终预测：outputs/.../prediction_mask/、prediction_boundary/（如启用 Boundary 模块）和 overlay/
+
+==================== 第二块：Memory 参数与推荐配置 ====================
+
+当前 formal_train.yaml 中的 Memory 配置如下：
+
+memory.enabled: false
+含义：是否启用 Memory。false 时完全保持原始 baseline 推理路径；true 时启用记忆库构建和推理引导。
+
+memory.bank_dir: ../outputs/memory_bank
+含义：Memory bank 的保存目录。每个样本一个 .pt 文件，另有 bank_metadata.json。
+
+memory.teacher_checkpoint: null
+含义：生成 Memory 候选伪标签时使用的教师模型权重；null 时沿用当前 pipeline 中的教师权重配置。
+
+memory.reverse_validation.enabled: true
+含义：是否启用反向验证。建议正式实验保持 true。
+
+memory.reverse_validation.calibration_samples: 5
+含义：用于估计候选伪标签质量的 LQ/calibration 样本数量。当前设置为 5。建议在 ablation 中测试 1、5、10，但 calibration 样本不能与最终 test 集重复。
+
+memory.reverse_validation.calibration_split: calibration
+含义：校准样本必须来自 manifest 中独立的 calibration split。
+
+memory.reverse_validation.quality_threshold: 0.85
+含义：伪标签进入 Memory bank 所需的最低反向验证 Dice。建议在 0.75、0.85、0.90、0.95 上进行阈值消融。
+
+memory.retrieval.top_k: 5
+含义：每个 query 检索的相似 Memory 数量。建议消融 k=1、3、5、10。
+
+memory.retrieval.similarity: cosine
+含义：图像特征相似度度量。当前为 cosine；如果后续使用标准化 embedding，也可以继续使用该设置。
+
+memory.storage.save_image_feature: true
+memory.storage.save_mask_feature: true
+memory.storage.save_quality_score: true
+含义：是否保存图像特征、mask 特征和质量分数。为保证记忆库可复现，正式实验建议全部保持 true。
+
+memory.fusion.enabled: true
+含义：是否在推理阶段使用 Memory guidance 与 SAM2 结果融合。
+
+memory.fusion.mode: attention
+含义：当前使用基于相似度和质量分数的 attention 加权模式。
+
+memory.fusion.alpha: 0.25
+含义：Memory guidance 在最终概率图中的融合比例。alpha=0 表示退化为 baseline；建议测试 0、0.10、0.25、0.50。
+
+memory.fusion.temperature: 0.1
+含义：softmax 温度。温度越低，权重越集中于最相似记忆项；建议测试 0.05、0.10、0.20。
+
+当前数据划分参数：HQ 由 manifest 的 train/val/test 控制；LQ 的配对样本中，建议使用 13 个 test、5 个 calibration、20 个 fewshot；剩余配对样本以及所有无配对 LQ 图像进入 unlabeled。当前真实数据约为 64 个配对 LQ mask 和 459 个未配对 LQ 图像，具体数量应以最新 manifest_report.json 为准。
+
+建议的正式对照实验：
+
+A. Baseline：memory.enabled=false，memory.fusion.enabled=false。
+B. Self-training：使用伪标签训练，但不使用 Memory guidance。
+C. Proposed：self-training + reverse-validated Memory bank + retrieval fusion。
+D. Ablation：分别关闭 reverse validation、关闭 quality weighting、改变 top-k、quality_threshold 和 alpha。
+
+所有对比实验应固定数据划分、随机种子、教师模型、训练轮数和测试集，指标至少报告 Dice、IoU 和 HD95。不要仅报告 Memory bank 中样本数量，还应报告通过率、质量分数分布和各 ablation 的结果。
+
+==================== 第三块：论文中的正确描述与创新点 ====================
+
+建议的方法命名：Quality-aware Reverse-Validated Memory Guidance（QRM-Guidance），中文可称“质量感知反向验证记忆引导模块”。如果论文希望突出域适应，也可称“Quality-aware Memory-guided Low-quality Domain Adaptation”。建议全文固定使用一个名称，不要在 Memory bank、memory module、prototype memory 和 propagation memory 之间反复更换概念。
+
+可直接用于论文 Methods 的中文表述：
+
+“为提升模型在低质量域中的预测稳定性，我们设计了一个独立于 SAM2 参数更新的质量感知记忆引导模块。该模块首先利用教师模型为无标注低质量图像生成候选伪标签，并从少量具有像素级标注的低质量校准集估计每个候选伪标签的跨样本可靠性。具体而言，候选伪标签被作为 support 信息用于校准样本预测，并通过平均 Dice 得到质量分数；仅保留质量分数高于预设阈值的候选项构建 Memory bank。对于待预测图像，模块根据图像特征相似度检索 top-k 个记忆项，并联合相似度与质量分数生成 mask guidance。最终预测由 SAM2 基础概率图与 Memory guidance 加权融合得到。由于该模块不修改 SAM2 encoder、prompt encoder 或预训练权重结构，因此可以作为可插拔的非参数组件接入原始分割流程。”
+
+可直接用于论文创新点的表述：
+
+“本研究的一个方法学贡献是提出了质量感知的反向验证 Memory Guidance。与直接累积低质量域伪标签不同，该方法利用少量真实标注校准样本对候选伪标签进行反向验证，从而在进入记忆库之前筛除跨样本迁移能力不足的伪标签。随后，模型通过相似样本检索获得结构先验，并以轻量概率融合的方式辅助 SAM2 完成低质量图像分割。该设计将伪标签可靠性估计、非参数记忆存储和推理阶段空间引导连接起来，在不改变 SAM2 主干结构的前提下提高了低质量域适应的可控性和可解释性。”
+
+建议在论文中明确区分三层贡献：
+
+第一，可靠性层：通过 reverse validation 将少量 LQ 真值转化为伪标签质量判据；
+第二，记忆层：保存图像特征、mask 特征和质量分数，形成可审计、可复用的 Memory bank；
+第三，引导层：在推理阶段检索相似可靠样本，并以 alpha 控制其对 SAM2 原始预测的影响。
+
+建议的公式描述：
+
+Q_i = (1/K) Σ_k Dice(P_{i,k}, Y_k)
+
+R(q) = TopK_{i}(sim(f_q, f_i))
+
+w_i = softmax((sim(f_q, f_i) × Q_i) / τ)
+
+G(q) = Σ_i∈R(q) w_i m_i
+
+P_final(q) = (1 - α)P_SAM2(q) + αG(q)
+
+其中 f_q 和 f_i 分别表示 query 与记忆项的图像特征，m_i 表示记忆项的 mask 特征，Q_i 表示反向验证质量分数，τ 表示温度参数，α 表示 Memory 融合强度。实际论文中应以代码最终实现的权重计算公式为准；如果后续修改为质量分数只参与候选筛选而不参与 softmax，则应同步修改公式和文字。
+
+推荐的实验结果描述模板：
+
+“在固定的 LQ test 集上，与不使用 Memory 的 self-training baseline 相比，加入 QRM-Guidance 后 Dice、IoU 和 HD95 分别变化为 [待填入结果]。在边界区域/细长腺体子集上，结果为 [待填入结果]，说明该模块对低质量域中的结构先验利用具有 [待填入结论]。进一步的 alpha、top-k 和质量阈值消融表明，[待填入最优配置及趋势]。由于 Memory guidance 不改变 SAM2 的主干参数，其性能变化可归因于可靠记忆检索和预测融合，而不是额外的 backbone 容量。”
+
+论文中应主动说明的边界：当前实现的 image_feature 是均值与标准差拼接的 6 维轻量特征，mask_feature 为 32×32 的缩放 mask；因此应将其描述为可复现的轻量外部记忆表示，不应声称已经使用 SAM2 原生高维图像 embedding。当前 Memory 主要提供预测引导，不等同于通过反向传播直接优化 SAM2 权重。若未来替换为 SAM2 encoder embedding 或真正的 SAM2 memory encoder，应在方法部分单独说明特征来源、维度、冻结策略及与预训练权重的兼容性。
+
+建议的图注：
+
+“Overview of the quality-aware reverse-validated Memory Guidance. Candidate pseudo-labels from unlabeled low-quality images are evaluated on a small calibration set, and reliable image–mask pairs are stored in a Memory bank. At inference, similar memory items are retrieved and fused with the SAM2 prediction to provide non-parametric structural guidance.”
+
+最终创新点不要写成“Memory 一定提高了所有指标”或“首次提出 Memory-based SAM2”，除非有完整对照实验和文献核查。更稳妥的表述是：“我们提出一种可插拔、质量感知、反向验证的外部记忆引导机制，并通过固定测试集、baseline 对比和参数消融评估其对低质量域分割的影响。”

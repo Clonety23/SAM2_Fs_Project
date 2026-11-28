@@ -1,0 +1,435 @@
+============================================================
+MeiboSAM 快速使用指南：完整训练、Memory、模块消融与模型切换
+============================================================
+
+适用项目目录：
+path\to\SAM2_Fs_Project
+
+说明：
+1. 下列命令按 PowerShell 语法编写。
+2. 正式训练使用 configs\formal_train.yaml，不使用 configs\example.yaml。
+3. 首次运行前必须确认 Python >= 3.10、CUDA 可用、官方 SAM2 已安装。
+4. 同一组论文实验必须固定 manifest、随机种子和测试集，不要根据测试集结果调参。
+5. 如果同一患者包含多幅图像，构建 manifest 时必须使用 --patient-id-regex 提取真实患者 ID。
+
+
+============================================================
+一、进入项目并安装依赖（新环境只运行一次）
+============================================================
+
+cd "path\to\SAM2_Fs_Project"
+
+pip install -e ".[formal]"
+
+【标注】
+- 如果 meibosam 命令无法识别，请确认当前终端使用的是安装项目时的同一个 Python 环境。
+- SAM2 官方包需要提前安装；本命令主要安装本项目及其正式实验依赖。
+
+
+============================================================
+二、构建数据清单（首次划分数据时运行一次）
+============================================================
+
+python data_preprocessing/build_manifest.py `
+  --hq-images "path\to\dataset\high_Q" `
+  --hq-masks "path\to\dataset\high_Q_mask" `
+  --lq-images "path\to\dataset\low_Q" `
+  --lq-masks "path\to\dataset\low_Q_mask" `
+  --output "data\manifest.csv" `
+  --seed 42 `
+  --lq-fewshot-count 20 `
+  --lq-calibration-count 5 `
+  --verify-images
+
+meibosam validate-manifest --manifest data\manifest.csv
+
+【标注】
+- HQ 默认划分为 train、val、test。
+- LQ 划分为 fewshot、calibration、test、unlabeled。
+- calibration 专门用于 Memory reverse validation，不能同时进入 few-shot 训练。
+- 如果 LQ 标注样本不足，请相应减小 --lq-fewshot-count 或 --lq-calibration-count。
+- manifest 生成后不要在每个训练阶段前重复生成，防止实验划分发生变化。
+- 程序同时生成 data\manifest.report.json，建议保存进实验档案。
+
+如果文件名类似 P012_L_upper.png，并且同一患者有多张图，可增加：
+
+  --patient-id-regex "^(P\d+)"
+
+
+============================================================
+三、正式环境检查（开始训练前运行）
+============================================================
+
+meibosam check-environment --config configs\formal_train.yaml
+
+【标注】
+以下项目必须通过：
+- python_gte_3_10: true
+- cuda_available: true
+- sam2_installed: true
+- pretrained_checkpoint: true
+- sliding_without_resize: true
+
+如果任意必要项目为 false，请先解决环境或权重问题，不要开始正式训练。
+
+
+============================================================
+四、标准完整流程：不使用 Memory
+============================================================
+
+当前 configs\formal_train.yaml 默认设置：
+
+memory:
+  enabled: false
+
+按以下顺序运行：
+
+meibosam run --config configs\formal_train.yaml --stage hq_train
+
+meibosam run --config configs\formal_train.yaml --stage zero_shot
+
+meibosam run --config configs\formal_train.yaml --stage few_shot
+
+meibosam run --config configs\formal_train.yaml --stage pseudo_label
+
+meibosam run --config configs\formal_train.yaml --stage self_train
+
+meibosam run --config configs\formal_train.yaml --stage evaluate --model-stage final
+
+【阶段含义】
+1. hq_train：使用 HQ train/val 训练，生成 hq_best.pt。
+2. zero_shot：使用 HQ 模型直接测试 HQ-Test 和 LQ-Test。
+3. few_shot：从 hq_best.pt 开始，用 LQ fewshot 数据适配。
+4. pseudo_label：使用 fewshot_best.pt 为 LQ-unlabeled 生成并筛选伪标签。
+5. self_train：混合 HQ GT、LQ few-shot GT 和伪标签进行最终训练。
+6. evaluate：评估 final_best.pt。
+
+主要输出目录：
+outputs\formal\
+
+训练曲线和 Grad-CAM：
+outputs\formal\visualizations\<stage>\training\history.csv
+outputs\formal\visualizations\<stage>\training\history.json
+outputs\formal\visualizations\<stage>\training\loss_dice_curves.png
+outputs\formal\visualizations\<stage>\gradcam\
+
+
+============================================================
+五、包含 Quality-aware Memory 的完整流程
+============================================================
+
+【重要】
+为了与无 Memory 基线严格分离，建议复制一份配置并命名为：
+configs\formal_train_memory.yaml
+
+在该配置中至少修改以下部分：
+
+output_dir: ../outputs/formal_memory
+
+memory:
+  enabled: true
+  bank_dir: ../outputs/memory_bank_formal
+  teacher_checkpoint: null
+  reverse_validation:
+    enabled: true
+    calibration_samples: 5
+    calibration_split: calibration
+    quality_threshold: 0.85
+  retrieval:
+    top_k: 5
+    similarity: cosine
+  storage:
+    save_image_feature: true
+    save_mask_feature: true
+    save_quality_score: true
+  fusion:
+    enabled: true
+    mode: attention
+    alpha: 0.25
+    temperature: 0.1
+
+运行顺序：
+
+meibosam check-environment --config configs\formal_train_memory.yaml
+
+meibosam run --config configs\formal_train_memory.yaml --stage hq_train
+
+meibosam run --config configs\formal_train_memory.yaml --stage zero_shot
+
+meibosam run --config configs\formal_train_memory.yaml --stage few_shot
+
+meibosam run --config configs\formal_train_memory.yaml --stage pseudo_label
+
+meibosam run --config configs\formal_train_memory.yaml --stage memory_build
+
+meibosam run --config configs\formal_train_memory.yaml --stage self_train
+
+meibosam run --config configs\formal_train_memory.yaml --stage evaluate --model-stage final
+
+Memory 输出：
+outputs\memory_bank_formal\bank_metadata.json
+outputs\memory_bank_formal\<sample_id>.pt
+outputs\formal_memory\memory_quality\quality_scores.csv
+outputs\formal_memory\memory_build.json
+
+Memory 对照结果：
+- 无 Memory：outputs\formal\metrics_final.json
+- 有 Memory：outputs\formal_memory\metrics_final.json
+
+【论文表述注意】
+当前 Memory 是外部 quality-aware retrieval guidance：
+查询图像与 memory image feature 进行 cosine retrieval，再利用质量分数和 attention 权重融合 support mask。
+它不是直接使用 SAM2 视频模型内部的原生 memory encoder/propagation API。
+
+【防止旧 Memory 污染】
+每次正式 Memory 实验应使用独立的 output_dir 和 bank_dir，例如：
+outputs\formal_memory_seed42
+outputs\memory_bank_seed42
+不要让新实验自动加载上一次实验遗留的 memory bank。
+
+
+============================================================
+六、模块消融实验（固定模型为 SAM2.1 Hiera Tiny）
+============================================================
+
+建议按依赖关系依次执行。
+
+------------------------------------------------------------
+A0：只有 HQ GT
+------------------------------------------------------------
+
+meibosam run --config configs\ablations\hq_only.yaml --stage ablation
+
+输出：
+outputs\ablations\hq_only\
+
+
+------------------------------------------------------------
+A1：HQ GT + LQ few-shot GT
+------------------------------------------------------------
+
+【前置】必须先完成 A0。
+
+meibosam run --config configs\ablations\hq_plus_fewshot.yaml --stage ablation
+
+输出：
+outputs\ablations\hq_plus_fewshot_k20\
+
+
+------------------------------------------------------------
+A2：HQ GT + 伪标签，不使用 LQ few-shot GT
+------------------------------------------------------------
+
+【前置】使用 A0 模型生成伪标签。
+
+meibosam run --config configs\pseudo_labels\hq_teacher.yaml --stage pseudo_label
+
+meibosam run --config configs\ablations\hq_plus_pseudo.yaml --stage ablation
+
+输出：
+outputs\ablations\hq_plus_pseudo\
+
+
+------------------------------------------------------------
+A3：完整监督组合
+HQ GT + LQ few-shot GT + few-shot 教师伪标签
+------------------------------------------------------------
+
+【前置】必须先完成 A1。
+
+meibosam run --config configs\pseudo_labels\fewshot_teacher.yaml --stage pseudo_label
+
+meibosam run --config configs\ablations\full.yaml --stage ablation
+
+输出：
+outputs\ablations\full_k20\
+
+
+------------------------------------------------------------
+A4：完整方法，但使用 resize 推理
+------------------------------------------------------------
+
+meibosam run --config configs\ablations\full_resize.yaml --stage ablation
+
+输出：
+outputs\ablations\full_k20_resize\
+
+
+每个消融目录的重要结果：
+- ablation_best.pt：验证集 Dice 最佳 checkpoint。
+- ablation_history.json：训练历史。
+- metrics_ablation.json：HQ-Test/LQ-Test 指标。
+- experiment_manifest.json：实际训练来源、样本数、few-shot ID 和权重。
+- visualizations\：Loss/Dice 曲线及 Grad-CAM。
+
+
+============================================================
+七、切换不同模型进行架构消融
+============================================================
+
+【实验原则】
+架构消融只改变模型，保持 manifest、seed、训练/测试数据和指标一致。
+当前 configs\models\ 中的配置适合先进行“HQ-only 架构对比”。
+
+
+------------------------------------------------------------
+1. U-Net
+------------------------------------------------------------
+
+meibosam run --config configs\models\unet.yaml --stage hq_train
+meibosam run --config configs\models\unet.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+2. FCN-ResNet50
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\fcn_resnet50.yaml
+meibosam run --config configs\models\fcn_resnet50.yaml --stage hq_train
+meibosam run --config configs\models\fcn_resnet50.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+3. DeepLabV3-ResNet50
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\deeplabv3_resnet50.yaml
+meibosam run --config configs\models\deeplabv3_resnet50.yaml --stage hq_train
+meibosam run --config configs\models\deeplabv3_resnet50.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+4. LRASPP-MobileNetV3
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\lraspp_mobilenet_v3_large.yaml
+meibosam run --config configs\models\lraspp_mobilenet_v3_large.yaml --stage hq_train
+meibosam run --config configs\models\lraspp_mobilenet_v3_large.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+5. SAM2.1 Hiera Tiny
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\sam2.1_hiera_tiny.yaml
+meibosam run --config configs\models\sam2.1_hiera_tiny.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_tiny.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+6. SAM2.1 Hiera Small
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\sam2.1_hiera_small.yaml
+meibosam run --config configs\models\sam2.1_hiera_small.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_small.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+7. SAM2.1 Hiera Base+
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\sam2.1_hiera_base_plus.yaml
+meibosam run --config configs\models\sam2.1_hiera_base_plus.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_base_plus.yaml --stage evaluate --model-stage hq
+
+
+------------------------------------------------------------
+8. SAM2.1 Hiera Large
+------------------------------------------------------------
+
+meibosam check-environment --config configs\models\sam2.1_hiera_large.yaml
+meibosam run --config configs\models\sam2.1_hiera_large.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_large.yaml --stage evaluate --model-stage hq
+
+
+============================================================
+八、汇总所有模型结果
+============================================================
+
+所有需要比较的模型完成 hq_train 后运行：
+
+meibosam benchmark --spec configs\benchmarks\all_architectures.yaml
+
+输出目录：
+outputs\benchmarks\all_architectures\
+
+主要文件：
+- benchmark_summary.csv：各模型总体指标与相对 reference 的差异。
+- benchmark_per_case.csv：逐病例指标和配对差异。
+- benchmark_metrics.json：完整机器可读结果。
+- prediction_mask\：每个模型的预测 mask。
+- comparison_panels\：原图、GT 和各模型预测对比图。
+
+【注意】
+- all_architectures.yaml 中列出的 checkpoint 必须存在。
+- 不参加比较的模型应在 benchmark 配置中设 enabled: false。
+- SAM2 Large 显存需求显著更高，必要时降低 batch_size，但要在论文表格中注明。
+
+
+============================================================
+九、建议的论文实验矩阵
+============================================================
+
+实验组 1：模块消融（固定 SAM2-Tiny）
+- A0：HQ only
+- A1：HQ + few-shot
+- A2：HQ + pseudo
+- A3：HQ + few-shot + pseudo
+- A4：A3 + Memory
+
+实验组 2：推理策略消融
+- resize
+- sliding window
+- sliding window + TTA
+
+实验组 3：Memory 消融
+- Memory disabled
+- Memory enabled
+- top_k：1 / 3 / 5
+- alpha：0.10 / 0.25 / 0.50
+- quality_threshold：0.80 / 0.85 / 0.90
+
+实验组 4：网络架构消融
+- U-Net
+- FCN-ResNet50
+- DeepLabV3-ResNet50
+- LRASPP-MobileNetV3
+- SAM2-Tiny
+- SAM2-Small
+- SAM2-Base+
+- SAM2-Large
+
+【必须遵守】
+每次只改变一个实验因素。所有比较应保持相同患者级数据划分、随机种子、评价指标和测试集。
+模型选择和阈值调整只使用 validation 数据，test 数据只用于最终一次报告。
+
+
+============================================================
+十、常用补充命令
+============================================================
+
+查看所有支持的模型：
+
+meibosam list-models
+
+单独为最终模型生成 Grad-CAM/报告：
+
+meibosam run --config configs\formal_train.yaml --stage report --model-stage final
+
+评估指定 checkpoint：
+
+meibosam run --config configs\formal_train.yaml --stage evaluate --checkpoint "完整checkpoint路径"
+
+检查训练是否输出 Dice：
+
+查看：
+outputs\<实验目录>\visualizations\<阶段>\training\history.csv
+
+其中应包含：
+epoch, train_loss, val_loss, train_dice, val_dice
+
+
+============================================================
+结束
+============================================================

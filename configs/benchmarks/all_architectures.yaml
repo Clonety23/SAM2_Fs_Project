@@ -1,0 +1,17 @@
+output_dir: ../../outputs/benchmarks/all_architectures
+reference: sam2_tiny
+qualities: [HQ, LQ]
+split: test
+save_predictions: true
+save_panels: true
+missing_checkpoint: error
+models:
+  - {id: unet, label: U-Net, config: ../models/unet.yaml, checkpoint: ../../outputs/models/unet/hq_best.pt}
+  - {id: fcn_r50, label: FCN-ResNet50, config: ../models/fcn_resnet50.yaml, checkpoint: ../../outputs/models/fcn_resnet50/hq_best.pt}
+  - {id: deeplabv3_r50, label: DeepLabV3-ResNet50, config: ../models/deeplabv3_resnet50.yaml, checkpoint: ../../outputs/models/deeplabv3_resnet50/hq_best.pt}
+  - {id: lraspp_mnv3, label: LRASPP-MobileNetV3, config: ../models/lraspp_mobilenet_v3_large.yaml, checkpoint: ../../outputs/models/lraspp_mobilenet_v3_large/hq_best.pt}
+  - {id: sam2_tiny, label: SAM2.1-Tiny, config: ../models/sam2.1_hiera_tiny.yaml, checkpoint: ../../outputs/models/sam2.1_hiera_tiny/hq_best.pt}
+  - {id: sam2_small, label: SAM2.1-Small, config: ../models/sam2.1_hiera_small.yaml, checkpoint: ../../outputs/models/sam2.1_hiera_small/hq_best.pt}
+  - {id: sam2_base_plus, label: SAM2.1-Base+, config: ../models/sam2.1_hiera_base_plus.yaml, checkpoint: ../../outputs/models/sam2.1_hiera_base_plus/hq_best.pt}
+  - {id: sam2_large, label: SAM2.1-Large, config: ../models/sam2.1_hiera_large.yaml, checkpoint: ../../outputs/models/sam2.1_hiera_large/hq_best.pt}
+

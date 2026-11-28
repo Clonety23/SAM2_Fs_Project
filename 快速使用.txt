@@ -1,0 +1,291 @@
+MeiboSAM 快速使用（纯净命令版）
+
+
+【1. 进入项目目录】
+用途：切换到 MeiboSAM 项目根目录。
+
+cd "path\to\SAM2_Fs_Project"
+
+
+【2. 安装项目依赖】
+用途：安装项目、正式训练依赖和 meibosam 命令。
+
+pip install -e ".[formal]"
+
+
+【3. 构建数据清单】
+用途：配对 HQ/LQ 图像与掩膜，并划分 train、val、test、fewshot、calibration 和 unlabeled。
+
+python data_preprocessing/build_manifest.py `
+  --hq-images "path\to\dataset\high_Q" `
+  --hq-masks "path\to\dataset\high_Q_mask" `
+  --lq-images "path\to\dataset\low_Q" `
+  --lq-masks "path\to\dataset\low_Q_mask" `
+  --output "data\manifest.csv" `
+  --seed 42 `
+  --lq-fewshot-count 20 `
+  --lq-calibration-count 5 `
+  --verify-images
+
+
+【4. 验证数据清单】
+用途：检查文件路径、标签、数据划分和患者级数据泄漏。
+
+meibosam validate-manifest --manifest data\manifest.csv
+
+
+【5. 检查正式训练环境】
+用途：检查 Python、CUDA、SAM2、预训练权重和滑窗配置。
+
+meibosam check-environment --config configs\formal_train.yaml
+
+
+============================================================
+标准完整流程（不使用 Memory）
+============================================================
+
+【6. HQ 监督训练】
+用途：使用 HQ train/val 训练基础分割模型。
+
+meibosam run --config configs\formal_train.yaml --stage hq_train
+
+
+【7. Zero-shot 评估】
+用途：使用 HQ 模型直接评估 HQ-Test 和 LQ-Test。
+
+meibosam run --config configs\formal_train.yaml --stage zero_shot
+
+
+【8. Few-shot 训练】
+用途：使用 LQ few-shot 标注数据适配 HQ 模型。
+
+meibosam run --config configs\formal_train.yaml --stage few_shot
+
+
+【9. 生成伪标签】
+用途：为 LQ-unlabeled 图像生成并筛选伪标签。
+
+meibosam run --config configs\formal_train.yaml --stage pseudo_label
+
+
+【10. 自训练】
+用途：混合 HQ GT、LQ few-shot GT 和伪标签训练最终模型。
+
+meibosam run --config configs\formal_train.yaml --stage self_train
+
+
+【11. 最终评估】
+用途：评估 final_best.pt 并输出 HQ/LQ 测试指标。
+
+meibosam run --config configs\formal_train.yaml --stage evaluate --model-stage final
+
+
+【12. 生成最终报告和 Grad-CAM】
+用途：为最终模型生成预测可视化和 Grad-CAM 报告。
+
+meibosam run --config configs\formal_train.yaml --stage report --model-stage final
+
+
+============================================================
+包含 Memory 的完整流程
+============================================================
+
+以下命令假设已准备好 configs\formal_train_memory.yaml，并已设置 memory.enabled: true。
+
+【13. 检查 Memory 配置环境】
+用途：检查 Memory 实验使用的模型、CUDA 和权重环境。
+
+meibosam check-environment --config configs\formal_train_memory.yaml
+
+
+【14. Memory 实验的 HQ 训练】
+用途：在独立 Memory 实验目录中训练 HQ 基础模型。
+
+meibosam run --config configs\formal_train_memory.yaml --stage hq_train
+
+
+【15. Memory 实验的 Zero-shot 评估】
+用途：记录建立 Memory 前的 HQ/LQ 跨域性能。
+
+meibosam run --config configs\formal_train_memory.yaml --stage zero_shot
+
+
+【16. Memory 实验的 Few-shot 训练】
+用途：训练用于伪标签和 Memory bank 构建的 few-shot 模型。
+
+meibosam run --config configs\formal_train_memory.yaml --stage few_shot
+
+
+【17. Memory 实验生成伪标签】
+用途：生成 Memory bank 的候选伪标签。
+
+meibosam run --config configs\formal_train_memory.yaml --stage pseudo_label
+
+
+【18. 构建 Memory bank】
+用途：使用 calibration 数据反向验证伪标签并保存高质量 Memory 条目。
+
+meibosam run --config configs\formal_train_memory.yaml --stage memory_build
+
+
+【19. Memory 实验自训练】
+用途：训练 Memory 实验对应的最终模型。
+
+meibosam run --config configs\formal_train_memory.yaml --stage self_train
+
+
+【20. Memory 最终评估】
+用途：加载 Memory bank，对最终模型进行 Memory guidance 评估。
+
+meibosam run --config configs\formal_train_memory.yaml --stage evaluate --model-stage final
+
+
+【21. Memory 最终报告】
+用途：生成包含 Memory guidance 的预测和 Grad-CAM 报告。
+
+meibosam run --config configs\formal_train_memory.yaml --stage report --model-stage final
+
+
+============================================================
+模块消融实验
+============================================================
+
+【22. A0：HQ only】
+用途：只使用 HQ GT，建立模块消融基线。
+
+meibosam run --config configs\ablations\hq_only.yaml --stage ablation
+
+
+【23. A1：HQ + Few-shot】
+用途：评估加入 LQ few-shot GT 的贡献。
+
+meibosam run --config configs\ablations\hq_plus_fewshot.yaml --stage ablation
+
+
+【24. 使用 HQ 教师生成伪标签】
+用途：为“不使用 few-shot”的伪标签消融生成伪标签。
+
+meibosam run --config configs\pseudo_labels\hq_teacher.yaml --stage pseudo_label
+
+
+【25. A2：HQ + Pseudo】
+用途：评估加入伪标签但不加入 LQ few-shot GT 的贡献。
+
+meibosam run --config configs\ablations\hq_plus_pseudo.yaml --stage ablation
+
+
+【26. 使用 Few-shot 教师生成伪标签】
+用途：为完整方法生成 few-shot 教师伪标签。
+
+meibosam run --config configs\pseudo_labels\fewshot_teacher.yaml --stage pseudo_label
+
+
+【27. A3：完整方法】
+用途：训练 HQ GT、LQ few-shot GT 和伪标签组合模型。
+
+meibosam run --config configs\ablations\full.yaml --stage ablation
+
+
+【28. A4：完整方法使用 resize】
+用途：比较 resize 与 sliding-window 推理方式。
+
+meibosam run --config configs\ablations\full_resize.yaml --stage ablation
+
+
+============================================================
+不同模型训练与评估
+============================================================
+
+【29. 查看支持的模型】
+用途：列出项目当前支持的全部模型名称。
+
+meibosam list-models
+
+
+【30. U-Net】
+用途：训练并评估 U-Net 架构基线。
+
+meibosam run --config configs\models\unet.yaml --stage hq_train
+meibosam run --config configs\models\unet.yaml --stage evaluate --model-stage hq
+
+
+【31. FCN-ResNet50】
+用途：训练并评估 FCN-ResNet50 架构基线。
+
+meibosam check-environment --config configs\models\fcn_resnet50.yaml
+meibosam run --config configs\models\fcn_resnet50.yaml --stage hq_train
+meibosam run --config configs\models\fcn_resnet50.yaml --stage evaluate --model-stage hq
+
+
+【32. DeepLabV3-ResNet50】
+用途：训练并评估 DeepLabV3-ResNet50 架构基线。
+
+meibosam check-environment --config configs\models\deeplabv3_resnet50.yaml
+meibosam run --config configs\models\deeplabv3_resnet50.yaml --stage hq_train
+meibosam run --config configs\models\deeplabv3_resnet50.yaml --stage evaluate --model-stage hq
+
+
+【33. LRASPP-MobileNetV3】
+用途：训练并评估轻量级 LRASPP-MobileNetV3 基线。
+
+meibosam check-environment --config configs\models\lraspp_mobilenet_v3_large.yaml
+meibosam run --config configs\models\lraspp_mobilenet_v3_large.yaml --stage hq_train
+meibosam run --config configs\models\lraspp_mobilenet_v3_large.yaml --stage evaluate --model-stage hq
+
+
+【34. SAM2.1 Hiera Tiny】
+用途：训练并评估 SAM2.1 Tiny。
+
+meibosam check-environment --config configs\models\sam2.1_hiera_tiny.yaml
+meibosam run --config configs\models\sam2.1_hiera_tiny.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_tiny.yaml --stage evaluate --model-stage hq
+
+
+【35. SAM2.1 Hiera Small】
+用途：训练并评估 SAM2.1 Small。
+
+meibosam check-environment --config configs\models\sam2.1_hiera_small.yaml
+meibosam run --config configs\models\sam2.1_hiera_small.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_small.yaml --stage evaluate --model-stage hq
+
+
+【36. SAM2.1 Hiera Base+】
+用途：训练并评估 SAM2.1 Base+。
+
+meibosam check-environment --config configs\models\sam2.1_hiera_base_plus.yaml
+meibosam run --config configs\models\sam2.1_hiera_base_plus.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_base_plus.yaml --stage evaluate --model-stage hq
+
+
+【37. SAM2.1 Hiera Large】
+用途：训练并评估 SAM2.1 Large。
+
+meibosam check-environment --config configs\models\sam2.1_hiera_large.yaml
+meibosam run --config configs\models\sam2.1_hiera_large.yaml --stage hq_train
+meibosam run --config configs\models\sam2.1_hiera_large.yaml --stage evaluate --model-stage hq
+
+
+============================================================
+模型结果汇总
+============================================================
+
+【38. 汇总所有架构】
+用途：汇总各模型指标、逐病例结果、预测掩膜和对比图。
+
+meibosam benchmark --spec configs\benchmarks\all_architectures.yaml
+
+
+============================================================
+指定模型或 checkpoint
+============================================================
+
+【39. 评估指定 checkpoint】
+用途：不依赖默认阶段文件名，直接评估指定模型权重。
+
+meibosam run --config configs\formal_train.yaml --stage evaluate --checkpoint "path\to\model.pt"
+
+
+【40. 为指定 checkpoint 生成报告】
+用途：直接为指定模型权重生成预测可视化和 Grad-CAM。
+
+meibosam run --config configs\formal_train.yaml --stage report --checkpoint "path\to\model.pt"

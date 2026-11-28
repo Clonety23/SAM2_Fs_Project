@@ -1,0 +1,21 @@
+# A4: complete supervision but direct-resize inference; compare with full.yaml.
+seed: 42
+device: cuda
+output_dir: ../../outputs/ablations/full_k20_resize
+data: {manifest: ../../data/manifest.csv, image_size: [1024, 1024], num_workers: 2}
+model: {name: sam2.1_hiera_tiny, checkpoint: ../../checkpoints/sam2.1_hiera_tiny.pt, sam2_config: configs/sam2.1/sam2.1_hiera_t.yaml, prompt_mode: full_box, input_size: 1024, freeze_image_encoder: true, freeze_prompt_encoder: true}
+train: {epochs: 100, batch_size: 1, learning_rate: 0.00001, weight_decay: 0.0001, threshold: 0.5, early_stopping_patience: 15, amp: true, amp_dtype: bfloat16, gradient_accumulation_steps: 4, max_grad_norm: 1.0}
+inference: {mode: resize, window_size: [1024, 1024], overlap: 0.25, batch_size: 1}
+ablation:
+  name: full_k20_resize
+  initial_checkpoint: ../../outputs/ablations/hq_plus_fewshot_k20/ablation_best.pt
+  pseudo_manifest: ../../outputs/pseudo/fewshot_teacher/pseudo_manifest.csv
+  use_hq_gt: true
+  use_lq_fewshot_gt: true
+  use_pseudo_labels: true
+  fewshot_k: 20
+  hq_weight: 1.0
+  lq_fewshot_weight: 1.0
+  pseudo_weight: 0.3
+  validation_quality: HQ
+  validation_split: val
